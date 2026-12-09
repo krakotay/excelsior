@@ -478,7 +478,7 @@ fn failed_sheet_selection_preserves_native_editor() -> Result<()> {
     assert!(editor.with_worksheet("Missing").is_err());
     editor.set_cell("B1", "alive")?;
     assert!(String::from_utf8_lossy(&editor.sheet_xml).contains("original"));
-    assert!(String::from_utf8_lossy(&editor.sheet_xml).contains("alive"));
+    assert!(String::from_utf8_lossy(&editor.current_sheet_xml()).contains("alive"));
     Ok(())
 }
 

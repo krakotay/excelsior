@@ -130,6 +130,7 @@ impl XlsxEditor {
             last_row,
             sheet_data_end: None,
             row_index: None,
+            row_edits: Default::default(),
             new_files: Default::default(),
             loaded_files: Default::default(),
             removed_files: Default::default(),
@@ -138,7 +139,7 @@ impl XlsxEditor {
     }
     fn load_sheet(&self, path: &str) -> Result<Bytes> {
         if path == self.sheet_path {
-            return Ok(self.sheet_xml.clone());
+            return Ok(self.current_sheet_xml());
         }
         if let Some(bytes) = self
             .new_files
@@ -157,6 +158,7 @@ impl XlsxEditor {
         }
         let bytes = self.load_sheet(&path)?;
         let last = last_row(&bytes)?;
+        self.flush_row_edits();
         let old_path = std::mem::replace(&mut self.sheet_path, path.clone());
         let old_bytes = std::mem::replace(&mut self.sheet_xml, bytes);
         self.new_files.insert(old_path, old_bytes);
@@ -245,6 +247,7 @@ impl XlsxEditor {
             max_file + 1
         );
         let rels = xml::append_child(&self.rels_xml, "Relationships", rel_tag.as_bytes())?;
+        self.flush_row_edits();
         let old_path = std::mem::replace(&mut self.sheet_path, path);
         self.new_files
             .insert(old_path, std::mem::take(&mut self.sheet_xml));
@@ -331,9 +334,11 @@ impl XlsxEditor {
                 self.loaded_files.remove(&path);
                 self.sheet_data_end = None;
                 self.row_index = None;
+                self.row_edits = Default::default();
             } else {
                 self.sheet_path.clear();
                 self.sheet_xml = Default::default();
+                self.row_edits = Default::default();
                 self.add_worksheet("Sheet1")?;
                 self.new_files.remove("");
             }
@@ -377,10 +382,16 @@ impl XlsxEditor {
             .prefix(".excelsior-save-")
             .suffix(".xlsx")
             .tempfile_in(parent)?;
+        let sheet = self.current_sheet_xml();
         if compression_threads == 1 {
-            self.write_archive(temp.path(), compression_level)?;
+            self.write_archive(temp.path(), compression_level, &sheet)?;
         } else {
-            self.write_archive_parallel(temp.path(), compression_level, compression_threads)?;
+            self.write_archive_parallel(
+                temp.path(),
+                compression_level,
+                compression_threads,
+                sheet,
+            )?;
         }
         if let Ok(metadata) = std::fs::metadata(path) {
             temp.as_file().set_permissions(metadata.permissions())?;
@@ -389,7 +400,13 @@ impl XlsxEditor {
         temp.persist(path).map_err(|e| e.error)?;
         Ok(())
     }
-    fn write_archive_parallel(&mut self, path: &Path, level: u8, threads: usize) -> Result<()> {
+    fn write_archive_parallel(
+        &mut self,
+        path: &Path,
+        level: u8,
+        threads: usize,
+        active_sheet: Bytes,
+    ) -> Result<()> {
         let mut input = ZipArchive::new(self.source.reader())?;
         let ct: Bytes = content_types(&read_part(&mut input, "[Content_Types].xml")?, self)?.into();
         let mut names = Vec::new();
@@ -420,7 +437,7 @@ impl XlsxEditor {
                 continue;
             }
             let (bytes, sheet) = if name == self.sheet_path {
-                (Some(self.sheet_xml.clone()), true)
+                (Some(active_sheet.clone()), true)
             } else {
                 match name.as_str() {
                     "xl/workbook.xml" => (Some(self.workbook_xml.clone()), false),
@@ -458,7 +475,12 @@ impl XlsxEditor {
         }
         Ok(())
     }
-    fn write_archive(&mut self, path: &Path, compression_level: u8) -> Result<()> {
+    fn write_archive(
+        &mut self,
+        path: &Path,
+        compression_level: u8,
+        active_sheet: &[u8],
+    ) -> Result<()> {
         let mut input = ZipArchive::new(self.source.reader())?;
         let mut output = ZipWriter::new(File::create(path)?);
         let ct = content_types(&read_part(&mut input, "[Content_Types].xml")?, self)?;
@@ -473,7 +495,7 @@ impl XlsxEditor {
                 let stats = write_sheet(
                     &mut output,
                     &name,
-                    &self.sheet_xml,
+                    active_sheet,
                     compression_level,
                     dimensions.get(&name).copied(),
                 )?;
@@ -521,7 +543,7 @@ impl XlsxEditor {
             let stats = write_sheet(
                 &mut output,
                 &self.sheet_path,
-                &self.sheet_xml,
+                active_sheet,
                 compression_level,
                 dimensions.get(&self.sheet_path).copied(),
             )?;

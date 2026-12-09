@@ -83,6 +83,7 @@ impl XlsxEditor {
     }
 
     fn ensure_cols_block(&mut self) -> Result<(usize, usize)> {
+        self.flush_row_edits();
         self.sheet_data_end = None;
         self.row_index = None;
         let context = crate::xml::root_context(&self.sheet_xml)?;

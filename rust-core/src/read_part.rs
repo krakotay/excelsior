@@ -32,7 +32,8 @@ impl XlsxEditor {
         Ok(last)
     }
     pub(crate) fn visit_cell_coordinates(&self, mut visit: impl FnMut(usize, u32)) -> Result<()> {
-        let sheet = xml::require(&self.sheet_xml, "sheetData")?;
+        let source = self.current_sheet_xml();
+        let sheet = xml::require(&source, "sheetData")?;
         for row in sheet.children() {
             for cell in row?.children() {
                 let cell = cell?;

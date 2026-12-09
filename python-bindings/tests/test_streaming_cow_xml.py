@@ -55,6 +55,48 @@ def test_editor_branches_keep_original_archive_after_another_branch_saves(tmp_pa
     assert read_book(snapshot)["Sheet1"]["B1"].value is None
 
 
+def test_indexed_row_edits_survive_branching_sheet_switches_and_saves(tmp_path):
+    path = tmp_path / "source.xlsx"
+    editor = Editor.create(path)
+    editor.append_table_at([["old", "=1+1"] for _ in range(12)], "A1")
+    editor.set_cell("A11", "longer value & text")
+    editor.set_cell("D3", "new column")
+    editor = editor.set_fill("A10:B11", "FFD966").set_number_format("A11", "@")
+    assert editor.last_rows_index("A:D") == [12, 12, 0, 3]
+
+    branch = editor.copy()
+    branch.set_cell("A11", "x")
+    branch.set_cell("A1", "branch edit")
+    branch = branch.add_worksheet("Other")
+    branch.set_cell("A1", "other sheet")
+    branch = branch.with_worksheet("Sheet1")
+    branch.append_row(["tail"])
+    branch_path = tmp_path / "branch.xlsx"
+    branch.save(branch_path, compression_threads=2)
+    branch.set_cell("A1", "after save")
+    branch.save(branch_path, compression_threads=2)
+
+    original = tmp_path / "original.xlsx"
+    editor.save(original)
+    with ZipFile(branch_path) as archive:
+        assert archive.testzip() is None
+    branch_book = read_book(branch_path)
+    sheet = branch_book["Sheet1"]
+    assert branch_book["Other"]["A1"].value == "other sheet"
+    assert sheet["A1"].value == "after save"
+    assert sheet["A11"].value == "x"
+    assert sheet["A11"].fill.fgColor.rgb.endswith("FFD966")
+    assert sheet["A11"].number_format == "@"
+    assert sheet["B11"].value == "=1+1"
+    assert sheet["D3"].value == "new column"
+    assert sheet["A13"].value == "tail"
+
+    original_sheet = read_book(original)["Sheet1"]
+    assert original_sheet["A1"].value == "old"
+    assert original_sheet["A11"].value == "longer value & text"
+    assert original_sheet.max_row == 12
+
+
 def test_editor_retains_source_when_path_is_removed(tmp_path):
     path = tmp_path / "removed.xlsx"
     editor = Editor.create(path)

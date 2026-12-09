@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.15.3
+
+- Keep edits to existing worksheet rows separate from the worksheet XML and
+  combine them when saving or making structural changes. Repeated edits reuse
+  the same row index, and Editor copies retain independent pending edits.
+- Use the row index for cell styles and bounded ranges, reusing the existing
+  worksheet pass for whole columns and ranges that need new rows.
+- Applying 500 fills with Python Editor to a generated 10,000-row,
+  12-column worksheet took 0.17 s instead of 25.40 s on Linux, including
+  opening and saving the workbook. The uncompressed ZIP members matched.
+
 ## 0.15.2
 
 - Add `excelsior.multithreading.WorkbookPool` with bounded native Rust file

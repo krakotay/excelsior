@@ -89,6 +89,7 @@ pub struct XlsxEditor {
     last_row: u32,
     sheet_data_end: Option<usize>,
     row_index: Option<Shared<rows::RowIndex>>,
+    row_edits: Shared<rows::RowEdits>,
     dimensions: Shared<HashMap<String, (usize, u32)>>,
     styles_xml: Bytes,   // содержимое styles.xml
     workbook_xml: Bytes, // содержимое workbook.xml (может изменяться)
@@ -354,6 +355,7 @@ impl XlsxEditor {
             col_idx_to_letters(c1),
             r1
         );
+        self.flush_row_edits();
         let root = xml::root(&self.sheet_xml)?;
         let tag = format!(r#"<mergeCell ref="{normalized}"/>"#);
         let updated = if let Some(merges) = root.child("mergeCells")? {

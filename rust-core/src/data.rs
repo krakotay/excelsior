@@ -115,6 +115,7 @@ impl XlsxEditor {
         I: IntoIterator<Item = Result<Vec<CellValue>>>,
     {
         let (start_col, start_row) = parse_coord(start)?;
+        self.flush_row_edits();
         let mut dimensions = self.dimensions.get(&self.sheet_path).copied();
         // Appending must not scan or rebuild all previous rows on every call.
         if start_row > self.last_row {

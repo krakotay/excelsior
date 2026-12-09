@@ -559,12 +559,7 @@ impl XlsxEditor {
         let target = parse_target(range)?;
         match &target {
             Target::All => unreachable!(),
-            Target::Cell(c) => {
-                let sid = self.cell_style_id(c)?;
-                let merged = merge_style_parts(self.read_style_parts(sid)?, &patch);
-                let style_id = self.ensure_style_from_parts(&merged)?;
-                self.apply_style_to_cell(c, style_id)?;
-            }
+            Target::Cell(_) => self.edit_style_target(&target, Some(&patch), true)?,
             Target::Rect { c0, r0, c1, r1 } => {
                 self.apply_patch_rect_one_pass(*c0, *r0, *c1, *r1, &patch)?;
             }
@@ -620,7 +615,7 @@ impl XlsxEditor {
         r1: u32,
         patch: &StyleParts,
     ) -> Result<()> {
-        self.edit_style_target(&Target::Rect { c0, r0, c1, r1 }, Some(patch), None, true)
+        self.edit_style_target(&Target::Rect { c0, r0, c1, r1 }, Some(patch), true)
     }
     fn apply_patch_col_one_pass(&mut self, col: u32, row: u32, patch: &StyleParts) -> Result<()> {
         self.edit_style_target(
@@ -631,18 +626,16 @@ impl XlsxEditor {
                 r1: crate::data::MAX_ROWS,
             },
             Some(patch),
-            None,
             false,
         )
     }
     fn apply_patch_row_one_pass(&mut self, row: u32, patch: &StyleParts) -> Result<()> {
-        self.edit_style_target(&Target::Row(row), Some(patch), None, false)
+        self.edit_style_target(&Target::Row(row), Some(patch), false)
     }
     fn edit_style_target(
         &mut self,
         target: &Target,
         patch: Option<&StyleParts>,
-        fixed: Option<u32>,
         materialize: bool,
     ) -> Result<()> {
         let mut cache = HashMap::new();
@@ -651,7 +644,7 @@ impl XlsxEditor {
             let sid = if let Some(patch) = patch {
                 Some(editor.get_or_make_sid(&mut cache, old, patch)?)
             } else {
-                fixed
+                None
             };
             let value = sid.map(|v| v.to_string());
             if old == sid {
@@ -670,8 +663,6 @@ impl XlsxEditor {
     where
         F: FnMut(&mut Self, &crate::xml::Element<'_>, usize, u32) -> Result<Option<Vec<u8>>>,
     {
-        let src = self.sheet_xml.clone();
-        let data = crate::xml::require(&src, "sheetData")?;
         let rect = if materialize {
             match target {
                 Target::Cell(c) => {
@@ -689,6 +680,47 @@ impl XlsxEditor {
         } else {
             None
         };
+        let row_bounds = match target {
+            Target::Cell(coord) => {
+                let row = crate::data::parse_coord(coord)?.1;
+                Some((row, row))
+            }
+            Target::Row(row) => Some((*row, *row)),
+            Target::Rect { r0, r1, .. } if r0.abs_diff(*r1) <= self.last_row / 4 => {
+                Some(((*r0).min(*r1), (*r0).max(*r1)))
+            }
+            _ => None,
+        };
+        if let Some((first, last)) = row_bounds
+            && self.ensure_row_index().is_ok()
+        {
+            let index = self.row_index.as_ref().unwrap().clone();
+            let rows = index.range(first, last);
+            // The sequential writer also creates any missing rows in a materialized range.
+            if rect.is_none() || rows.len() == (last - first + 1) as usize {
+                let source = self.sheet_xml.clone();
+                let edits = self.row_edits.clone();
+                let mut replacements = Vec::new();
+                for (number, span) in rows {
+                    let row = index.row(&source, &edits, span)?;
+                    if let Some(updated) =
+                        self.transform_row(&row, *number, target, rect, &mut transform)?
+                    {
+                        replacements.push((span.clone(), updated));
+                    }
+                }
+                drop(edits);
+                if !replacements.is_empty() {
+                    for (span, updated) in replacements {
+                        self.row_edits.replace(span, updated);
+                    }
+                    self.include_style_dimensions(rect);
+                }
+                return Ok(());
+            }
+        }
+        let src = self.current_sheet_xml();
+        let data = crate::xml::require(&src, "sheetData")?;
         let mut content = crate::xml::begin_content(&src, &data)?;
         let mut next = rect.map(|(_, row, _, _)| row);
         let mut changed = false;
@@ -746,18 +778,24 @@ impl XlsxEditor {
             self.sheet_xml = content.into();
             self.sheet_data_end = None;
             self.row_index = None;
-            if let Some((_, _, column, last)) = rect {
-                self.last_row = self.last_row.max(last);
-                if let Some((columns, rows)) = self.dimensions.get(&self.sheet_path).copied() {
-                    self.dimensions.insert(
-                        self.sheet_path.clone(),
-                        (columns.max(column as usize + 1), rows.max(last)),
-                    );
-                }
-            }
+            self.row_edits = Default::default();
+            self.include_style_dimensions(rect);
         }
         Ok(())
     }
+
+    fn include_style_dimensions(&mut self, rect: Option<(u32, u32, u32, u32)>) {
+        if let Some((_, _, column, last)) = rect {
+            self.last_row = self.last_row.max(last);
+            if let Some((columns, rows)) = self.dimensions.get(&self.sheet_path).copied() {
+                self.dimensions.insert(
+                    self.sheet_path.clone(),
+                    (columns.max(column as usize + 1), rows.max(last)),
+                );
+            }
+        }
+    }
+
     fn transform_row<F>(
         &mut self,
         row: &crate::xml::Element<'_>,
@@ -893,14 +931,10 @@ impl XlsxEditor {
 
 impl XlsxEditor {
     fn apply_patch(&mut self, range: &str, patch: StyleParts) -> Result<()> {
-        let mut sid_cache: HashMap<Option<u32>, u32> = HashMap::new();
-
         match parse_target(range)? {
             Target::All => unreachable!(),
-            Target::Cell(cell) => {
-                let sid = self.cell_style_id(&cell)?;
-                let new_sid = self.get_or_make_sid(&mut sid_cache, sid, &patch)?;
-                self.apply_style_to_cell(&cell, new_sid)?;
+            target @ Target::Cell(_) => {
+                self.edit_style_target(&target, Some(&patch), true)?;
             }
             Target::Rect { c0, r0, c1, r1 } => {
                 // 1) сначала гарантируем наличие <c r=".."> в диапазоне
@@ -1345,9 +1379,11 @@ impl XlsxEditor {
         Ok(new_id)
     }
 
+    #[cfg(test)]
     pub(crate) fn cell_style_id(&self, coord: &str) -> Result<Option<u32>> {
         let (col, number) = crate::data::parse_coord(coord)?;
-        let data = crate::xml::require(&self.sheet_xml, "sheetData")?;
+        let source = self.current_sheet_xml();
+        let data = crate::xml::require(&source, "sheetData")?;
         for row in data.children() {
             let row = row?;
             if row
@@ -1372,20 +1408,17 @@ impl XlsxEditor {
         }
         Ok(None)
     }
-    fn apply_style_to_cell(&mut self, coord: &str, style: u32) -> Result<()> {
-        self.edit_style_target(&Target::Cell(coord.to_owned()), None, Some(style), true)
-    }
     fn remove_style_from_cell(&mut self, coord: &str) -> Result<()> {
-        self.edit_style_target(&Target::Cell(coord.to_owned()), None, None, false)
+        self.edit_style_target(&Target::Cell(coord.to_owned()), None, false)
     }
     fn remove_style_rect(&mut self, c0: u32, r0: u32, c1: u32, r1: u32) -> Result<()> {
-        self.edit_style_target(&Target::Rect { c0, r0, c1, r1 }, None, None, false)
+        self.edit_style_target(&Target::Rect { c0, r0, c1, r1 }, None, false)
     }
     fn remove_style_row(&mut self, row: u32) -> Result<()> {
-        self.edit_style_target(&Target::Row(row), None, None, false)
+        self.edit_style_target(&Target::Row(row), None, false)
     }
     fn remove_style_col(&mut self, col: u32) -> Result<()> {
-        self.edit_style_target(&Target::Col(col), None, None, false)
+        self.edit_style_target(&Target::Col(col), None, false)
     }
 
     pub fn force_column_formats(&mut self, formats: &[(usize, String)]) -> Result<()> {
